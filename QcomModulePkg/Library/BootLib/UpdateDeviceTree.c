@@ -72,8 +72,6 @@ STATIC struct DisplaySplashBufferInfo splashBuf;
 STATIC UINTN splashBufSize = sizeof (splashBuf);
 STATIC RmVmGetHypResResponse *HypResources = NULL;
 STATIC INT32 ScmiChanOffset = -FDT_ERR_NOTFOUND;
-STATIC INT32 ShmemAddrCells = -1;
-STATIC INT32 ShmemSizeCells = -1;
 
 STATIC VOID
 PrintSplashMemInfo (CONST CHAR8 *data, INT32 datalen)
@@ -1461,6 +1459,7 @@ GetChannelInfo(IN VOID *fdt, IN INT32 Offset, OUT UINT32 *Address, OUT UINT32 *S
   EFI_STATUS Status = EFI_SUCCESS;
   const fdt32_t *Val;
   INT32 ShmemOffset;
+  INT32 ShmemParent;
   INT32 Len;
   INT32 LocalAddrCells;
   INT32 LocalSizeCells;
@@ -1488,9 +1487,26 @@ GetChannelInfo(IN VOID *fdt, IN INT32 Offset, OUT UINT32 *Address, OUT UINT32 *S
     return EFI_NOT_FOUND;
   }
 
-  /* Cell counts computed once in UpdateScmiInfo and cached globally. */
-  LocalAddrCells = ShmemAddrCells;
-  LocalSizeCells = ShmemSizeCells;
+  /*
+   * Derive the reg format from this shmem node's OWN parent rather than
+   * from a value cached across the whole DT.  SCMI channels live under
+   * /firmware and USCMI channels under /soc, and their shmem containers
+   * are independent nodes that may declare different
+   * #address-cells/#size-cells.  Reusing one container's cell counts to
+   * parse another's reg silently yields the wrong address/size -- e.g.
+   * parsing a 1/2 container as 1/1 reads size from the size-high cell
+   * (normally 0), after which PopulateScmiChannel would write the cap-id
+   * to Address - 8 instead of Address + Size - 8.
+   */
+  ShmemParent = fdt_parent_offset (fdt, ShmemOffset);
+  if (ShmemParent < 0) {
+    DEBUG ((EFI_D_ERROR, "Failed to get parent of shmem node: %d\n",
+            ShmemParent));
+    return EFI_NOT_FOUND;
+  }
+
+  LocalAddrCells = fdt_address_cells (fdt, ShmemParent);
+  LocalSizeCells = fdt_size_cells (fdt, ShmemParent);
 
   /*
    * Reject implausible cell counts before any size arithmetic.  Legal
@@ -1650,6 +1666,17 @@ PopulateScmiChannel(IN VOID *fdt, IN INT32 SubNodeOffset, OUT UINT32 *Label)
   if (Status != EFI_SUCCESS)
     return Status;
 
+  /*
+   * The cap-id is an 8-byte write at Address + Size - 8, so a region
+   * smaller than 8 bytes would underflow and land outside the shmem.
+   */
+  if (Size < sizeof (CapId)) {
+    DEBUG ((EFI_D_ERROR,
+            "shmem region too small for cap-id: Address=0x%x Size=0x%x\n",
+            Address, Size));
+    return EFI_NOT_FOUND;
+  }
+
   /* Channel Address is 32 bit long as its reserved under 4Gig.
    * The Address is used as Labels for scmi doorbells
    */
@@ -1684,99 +1711,101 @@ fdt_node_check_status_ok(const void *fdt, int nodeoffset)
   return !(memcmp(prop, status, strlen(status)) == 0);
 }
 
+/*
+ * Patch every enabled child of ParentOffset matching Compatible: write the
+ * doorbell cap-id into its shmem and fix up its interrupts property.  Nodes
+ * with status = "disabled" are skipped; a node without a status property is
+ * treated as enabled by fdt_node_check_status_ok().
+ */
+STATIC EFI_STATUS
+PatchScmiChannels (IN VOID *fdt,
+                   IN INT32 ParentOffset,
+                   IN CONST CHAR8 *Compatible)
+{
+  EFI_STATUS Status = EFI_SUCCESS;
+  INT32 SubNodeOffset;
+  UINT32 Label;
+
+  for (SubNodeOffset = fdt_first_subnode (fdt, ParentOffset);
+       SubNodeOffset >= 0;
+       SubNodeOffset = fdt_next_subnode (fdt, SubNodeOffset)) {
+    if (fdt_node_check_compatible (fdt, SubNodeOffset, Compatible) ||
+        fdt_node_check_status_ok (fdt, SubNodeOffset)) {
+      continue;
+    }
+
+    Status = PopulateScmiChannel (fdt, SubNodeOffset, &Label);
+    if (Status != EFI_SUCCESS) {
+      DEBUG ((EFI_D_ERROR, "Failed to populate scmi channel\n"));
+      return Status;
+    }
+
+    Status = FixupScmiA2pIrq (fdt, SubNodeOffset, Label);
+    if (Status != EFI_SUCCESS) {
+      DEBUG ((EFI_D_ERROR, "Failed to update scmi irq info\n"));
+      return Status;
+    }
+  }
+
+  return Status;
+}
+
 EFI_STATUS
 UpdateScmiInfo(VOID *fdt)
 {
   EFI_STATUS Status = EFI_SUCCESS;
-  CONST CHAR8 *Compatible = "qcom,scmi-smc";
-  INT32 FwOffset;
-  INT32 SubNodeOffset;
-  UINT32 Label;
+  INT32 ParentOffset;
+  UINT32 Index;
+  BOOLEAN FoundParent = FALSE;
 
-  /* Get offset of the firmware node */
-  FwOffset = FdtPathOffset (fdt, "/firmware");
-  if (FwOffset < 0) {
-    DEBUG ((EFI_D_ERROR, "No /firmware node found...\n"));
-    return EFI_NOT_FOUND;
-  }
+  /*
+   * SCMI channels live under /firmware, USCMI channels under /soc.  Both
+   * are patched the same way.
+   */
+  STATIC CONST struct {
+    CONST CHAR8 *Path;
+    CONST CHAR8 *Compatible;
+  } ScmiParents[] = {
+    { "/firmware", "qcom,scmi-smc"  },
+    { "/soc",      "qcom,uscmi-smc" },
+  };
 
+  /*
+   * Optional alias naming the shmem container, used only to bound the
+   * phandle walk in FdtShmemNodeOffsetByPhandle().  Cell counts are NOT
+   * derived from it -- GetChannelInfo() reads them from each shmem
+   * node's own parent, so channels under different containers (and with
+   * different reg formats) are each parsed correctly.
+   */
   ScmiChanOffset = FdtPathOffset (fdt, "scmichannels");
   if (ScmiChanOffset < 0) {
     DEBUG ((EFI_D_VERBOSE, "No 'scmichannels' alias\n"));
   }
 
-  /* Reset cached cell counts to ensure no stale values from a prior call. */
-  ShmemAddrCells = -1;
-  ShmemSizeCells = -1;
+  for (Index = 0; Index < ARRAY_SIZE (ScmiParents); Index++) {
+    ParentOffset = FdtPathOffset (fdt, ScmiParents[Index].Path);
+    if (ParentOffset < 0) {
+      DEBUG ((EFI_D_VERBOSE, "No %a node found...\n",
+              ScmiParents[Index].Path));
+      continue;
+    }
+
+    FoundParent = TRUE;
+
+    Status = PatchScmiChannels (fdt, ParentOffset,
+                                ScmiParents[Index].Compatible);
+    if (Status != EFI_SUCCESS) {
+      return Status;
+    }
+  }
 
   /*
-   * Resolve shmem cell counts once.  With the alias, the alias target is
-   * the shmem container whose #address-cells/#size-cells describe the
-   * children's reg format.  Without it, locate the first qcom,scmi-smc
-   * channel's shmem phandle and derive cell counts from that node's
-   * parent.  This avoids a blind fdt_node_offset_by_compatible() scan
-   * that could hit unrelated arm,scmi-shmem nodes (e.g., PDP shmem).
+   * Neither parent present means the DT is not one we know how to patch;
+   * previously this was reported as a missing /firmware node.
    */
-  if (ScmiChanOffset >= 0) {
-    ShmemAddrCells = fdt_address_cells (fdt, ScmiChanOffset);
-    ShmemSizeCells = fdt_size_cells (fdt, ScmiChanOffset);
-  } else {
-    INT32 ChanNode;
-    INT32 ShmemNode = -1;
-
-    /* Find the first qcom,scmi-smc channel and follow its shmem phandle. */
-    for (ChanNode = fdt_first_subnode (fdt, FwOffset);
-         ChanNode >= 0;
-         ChanNode = fdt_next_subnode (fdt, ChanNode)) {
-      if (!fdt_node_check_compatible (fdt, ChanNode, Compatible)) {
-        const fdt32_t *Ph;
-        INT32 PhLen;
-
-        Ph = fdt_getprop (fdt, ChanNode, "shmem", &PhLen);
-        if (Ph && PhLen == sizeof (*Ph)) {
-          ShmemNode = fdt_node_offset_by_phandle (fdt, fdt32_to_cpu (*Ph));
-          break;
-        }
-      }
-    }
-
-    if (ShmemNode >= 0) {
-      INT32 Parent = fdt_parent_offset (fdt, ShmemNode);
-
-      if (Parent >= 0) {
-        ShmemAddrCells = fdt_address_cells (fdt, Parent);
-        ShmemSizeCells = fdt_size_cells (fdt, Parent);
-      } else {
-        DEBUG ((EFI_D_VERBOSE, "Failed to get parent of shmem node: %d\n", Parent));
-      }
-    } else {
-      DEBUG ((EFI_D_VERBOSE, "No arm,scmi-shmem node found via fallback path\n"));
-    }
-  }
-
-  if (ShmemAddrCells < 1 || ShmemAddrCells > 2 ||
-      ShmemSizeCells < 1 || ShmemSizeCells > 2) {
-    DEBUG ((EFI_D_ERROR, "Invalid shmem cell counts: addr=%d size=%d\n",
-            ShmemAddrCells, ShmemSizeCells));
+  if (!FoundParent) {
+    DEBUG ((EFI_D_ERROR, "No /firmware or /soc node found...\n"));
     return EFI_NOT_FOUND;
-  }
-
-  for (SubNodeOffset = fdt_first_subnode(fdt, FwOffset);
-       SubNodeOffset >= 0;
-       SubNodeOffset = fdt_next_subnode(fdt, SubNodeOffset)) {
-    if (!fdt_node_check_compatible(fdt, SubNodeOffset, Compatible) &&
-        !fdt_node_check_status_ok(fdt, SubNodeOffset)) {
-      Status = PopulateScmiChannel(fdt, SubNodeOffset, &Label);
-      if (Status != EFI_SUCCESS) {
-        DEBUG ((EFI_D_ERROR, "Failed to populate scmi channel\n"));
-        return Status;
-      }
-      Status = FixupScmiA2pIrq(fdt, SubNodeOffset, Label);
-      if (Status != EFI_SUCCESS) {
-        DEBUG ((EFI_D_ERROR, "Failed to update scmi irq info\n"));
-        return Status;
-      }
-    }
   }
 
   return Status;
